@@ -70,7 +70,112 @@ void writeWord(uint32_t addr, uint32_t value) {
   writeByte(addr + 3, (value & 0xFF000000) >> 24);
 }
 
+uint16_t readHalf(uint32_t addr) {
+  uint8_t b1 = readByte(addr);
+  uint8_t b2 = readByte(addr + 1);
+  return (b1) | (b2) << (8);
+}
+
+int countSetBits16(uint16_t n) {
+  int count = 0;
+  while (n > 0) {
+    n &= (n - 1);
+    count++;
+  }
+  return count;
+}
+
 bool cpuStep() {
+
+  if ((CPSR & 0x00000020) == 0x00000020) { // Thumb mode - 16 bit instructions
+    uint16_t halfword = readHalf(registers[15]);
+    cout << hex << setfill('0') << setw(8) << +registers[15] << "\n";
+    cout << hex << setfill('0') << setw(4) << +halfword << "\n";
+
+    if ((halfword & 0xFE00) == 0xB400) { // PUSH
+      uint16_t rb = (halfword & 0x0100);
+      uint16_t rl = (halfword & 0x00FF);
+      int count = countSetBits16(rl);
+      if (countSetBits16(rb))
+        count++;
+      registers[13] = registers[13] - (count * 4);
+      uint32_t sp = registers[13];
+      for (int i = 0; i < 8; i++) {
+        if ((rl >> i) & 1) {
+          writeWord(sp, registers[i]);
+          sp += 4;
+        }
+      }
+      if (rb != 0) {
+        writeWord(sp, registers[14]);
+        sp += 4;
+      }
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[13] << "\n" << endl;
+      return 1;
+    } else if (((halfword & 0xFC00) == 0x4400) &&
+               (halfword & 0x0300) == 0x0200) { // thumb MOV register
+      uint16_t h1 = (halfword & 0x0080) >> 7;
+      uint16_t h2 = (halfword & 0x0040) >> 6;
+      uint16_t rm = (halfword & 0x0038) >> 3;
+      uint16_t rd = (halfword & 0x0007);
+      uint16_t destination = rd;
+      if (h1)
+        destination += 8;
+      uint16_t sourceNO = rm;
+      if (h2)
+        sourceNO += 8;
+      registers[destination] = registers[sourceNO];
+      if (destination != 15)
+        registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[destination] << "\n"
+           << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x2000) { // MOVS immediate
+      uint16_t d = (halfword & 0x0700) >> 8;
+      uint16_t m = (halfword & 0x00FF);
+      registers[d] = m;
+      CPSR &= ~(0xC0000000);
+      if (registers[d] & 0x80000000)
+        CPSR |= 0x80000000;
+      if (registers[d] == 0)
+        CPSR |= 0x40000000;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[d] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0xF000) { // thumb BL
+      uint16_t halfword2 = readHalf(registers[15] + 2);
+      if ((halfword2 & 0xD000) == 0xD000) {
+        uint16_t s = (halfword & 0x0400) >> 10;
+        uint16_t imm10 = (halfword & 0x03FF);
+        uint16_t J1 = (halfword2 & 0x2000) >> 13;
+        uint16_t J2 = (halfword2 & 0x0800) >> 11;
+        uint16_t imm11 = (halfword2 & 0x07FF);
+        uint16_t I1 = 0, I2 = 0;
+        if (J1 == s)
+          I1 = 1;
+        if (J2 == s)
+          I2 = 1;
+        uint32_t offset = (s) << (24) | (I1) << (23) | (I2) << (22) |
+                          (imm10 << 12) | (imm11 << 1);
+        if (s)
+          offset |= 0xFE000000;
+        uint32_t returnaddr = registers[15] + 4;
+        registers[14] = returnaddr;
+        registers[15] = returnaddr + offset;
+
+        cout << hex << setfill('0') << setw(8) << +registers[15] << "\n"
+             << endl;
+        return 1;
+      } else {
+        cerr << "not implemented yett!" << endl;
+        return 0;
+      }
+    }
+
+    cerr << "Thumb not implemented yet!" << endl;
+    return 0;
+  }
 
   uint32_t instruction = readWord(registers[15]);
   cout << hex << setfill('0') << setw(8) << +registers[15] << "\n";
@@ -85,19 +190,36 @@ bool cpuStep() {
     registers[15] = destination;
     cout << "executed!\n" << endl;
   } else if ((instruction & 0x0E000000) == 0x02000000 &&
-             (instruction & 0x01E00000) == 0x01A00000) { // MOV
+             (instruction & 0x01E00000) == 0x01A00000) { // MOV immediate
     uint32_t d = (instruction & 0x0000F000) >> 12;
     uint32_t r0 = (instruction & 0x000000F00) >> 8;
     uint32_t m = (instruction & 0x0000000FF);
     if (r0 == 0) {
       registers[d] = m;
-      registers[15] = registers[15] + 4;
+      if (d != 15)
+        registers[15] += 4;
       cout << hex << setfill('0') << setw(8) << +registers[d] << "\n";
     } else {
       cerr << "not implemented yet!" << endl;
       return 0;
     }
-
+  } else if ((instruction & 0x0E000000) == 0x00000000 &&
+             (instruction & 0x01E00000) == 0x01A00000) { // MOV register
+    uint32_t d = (instruction & 0x0000F000) >> 12;
+    uint32_t sr = (instruction & 0x0000000F);
+    uint32_t cf = (instruction & 0x00000FF0) >> 4;
+    if (cf == 0) {
+      uint32_t operand = registers[sr];
+      if (sr == 15)
+        operand += 8;
+      registers[d] = operand;
+      if (d != 15)
+        registers[15] += 4;
+      cout << hex << setfill('0') << setw(8) << +registers[d] << "\n";
+    } else {
+      cerr << "not implemented yet!";
+      return 0;
+    }
   } else if ((instruction & 0x0FF00000) == 0x01200000 &&
              (instruction & 0x0000FFF0) == 0x0000F000) { // MSR
     uint32_t lm = (instruction & 0x000F0000) >> 16;
@@ -154,7 +276,16 @@ bool cpuStep() {
     registers[15] += 4;
     cout << hex << setfill('0') << setw(8) << +readWord(destination) << "\n"
          << endl;
-
+  } else if ((instruction & 0x0FFFFFF0) == 0x012FFF10) { // BX
+    uint32_t sr = (instruction & 0x0000000F);
+    uint32_t target_value = registers[sr];
+    if ((target_value & 0x00000001) == 0x00000001) {
+      CPSR |= 0x00000020;
+      registers[15] = (target_value & 0xFFFFFFFE);
+    } else {
+      CPSR &= 0xFFFFFFDF;
+      registers[15] = (target_value & 0xFFFFFFFC);
+    }
   } else {
     cerr << "Not implemented yet!" << endl;
     return 0;
@@ -173,8 +304,9 @@ int main() {
   checkROM(file);
   getROMdata(file, s);
 
-  registers[15] = 0x08000000; // registers[15] is the program counter(P.C.) ,
+  registers[15] = 0x08000000; // registers[15] is the program counter(P.C.)
                               // registers[13] is Stack pointer(S.P)
+                              // registers[14] is link register(L.R.)
   for (int i = 0; i < 20; i++)
     if (!cpuStep())
       break;
