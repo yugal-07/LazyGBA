@@ -12,6 +12,7 @@ vector<uint8_t> EWRAM(256 * 1024, 0);
 vector<uint8_t> IWRAM(32 * 1024, 0);
 vector<uint32_t> registers(16, 0);
 uint32_t CPSR = 0;
+vector<uint8_t> PaletteRAM(1024, 0);
 
 void checkROM(ifstream &file) {
   if (!file) {
@@ -39,6 +40,9 @@ uint8_t readByte(uint32_t addr) {
   } else if (addr >= 0x03000000 && addr < 0x03000000 + IWRAM.size()) {
     // it means addr is inside IWRAM
     return IWRAM[addr - 0x03000000];
+  } else if (addr >= 0x05000000 && addr < 0x05000000 + PaletteRAM.size()) {
+    // addr is inside Palette RAM
+    return PaletteRAM[addr - 0x05000000];
   } else {
     cerr << "error reading address!" << endl;
     return 0;
@@ -51,6 +55,8 @@ void writeByte(uint32_t addr, uint8_t value) {
     EWRAM[addr - 0x02000000] = value; // EWRAM
   } else if (addr >= 0x03000000 && addr < 0x03000000 + IWRAM.size()) {
     IWRAM[addr - 0x03000000] = value; // IWRAM
+  } else if (addr >= 0x05000000 && addr < 0x05000000 + PaletteRAM.size()) {
+    PaletteRAM[addr - 0x05000000] = value; // Palette RAM
   } else {
     cerr << "error writing address!" << endl;
   }
@@ -74,6 +80,10 @@ uint16_t readHalf(uint32_t addr) {
   uint8_t b1 = readByte(addr);
   uint8_t b2 = readByte(addr + 1);
   return (b1) | (b2) << (8);
+}
+void writeHalf(uint32_t addr, uint16_t value) {
+  writeByte(addr, value & 0x00FF);
+  writeByte(addr + 1, (value & 0xFF00) >> 8);
 }
 
 int countSetBits16(uint16_t n) {
@@ -161,7 +171,7 @@ bool cpuStep() {
         if (s)
           offset |= 0xFE000000;
         uint32_t returnaddr = registers[15] + 4;
-        registers[14] = returnaddr;
+        registers[14] = (returnaddr | 0x00000001);
         registers[15] = returnaddr + offset;
 
         cout << hex << setfill('0') << setw(8) << +registers[15] << "\n"
@@ -171,6 +181,136 @@ bool cpuStep() {
         cerr << "not implemented yett!" << endl;
         return 0;
       }
+    } else if ((halfword & 0xFF00) == 0xDF00) { // SVC
+      uint16_t sn = (halfword & 0x00FF);
+      cout << hex << setfill('0') << setw(4) << +sn << "\n" << endl;
+      registers[15] += 2;
+      return 1;
+    } else if ((halfword & 0xFF80) == 0x4700) { // Thumb BX
+      uint16_t sr = (halfword & 0x0078) >> 3;
+      uint32_t target_value = registers[sr];
+      if (target_value & 0x00000001) {
+        CPSR |= 0x00000020;
+        registers[15] = (target_value & ~0x00000001);
+      } else {
+        CPSR &= ~0x00000020;
+        registers[15] &= (target_value & ~0x00000002);
+      }
+      cout << hex << setfill('0') << setw(8) << +registers[15] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x0000) { // LSLS immediate
+      uint16_t imm5 = (halfword & 0x07C0) >> 6;
+      uint16_t sr = (halfword & 0x0038) >> 3;
+      uint16_t dr = (halfword & 0x0007);
+      registers[dr] = registers[sr] << imm5;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[dr] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x4800) { // Thumb LDR literal
+      uint16_t rd = (halfword & 0x0700) >> 8;
+      uint16_t imm8 = (halfword & 0x00FF);
+      uint16_t offset = imm8 * 4;
+      uint32_t addr = ((registers[15] + 4) & ~0x00000003) + offset;
+      registers[rd] = readWord(addr);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFE00) == 0x1C00) { // ADDS immediate - 3 bit
+      uint16_t imm3 = (halfword & 0x01C0) >> 6;
+      uint16_t sr = (halfword & 0x0038) >> 3;
+      uint16_t dr = (halfword & 0x0007);
+      registers[dr] = registers[sr] + imm3;
+      CPSR &= ~(0xC0000000);
+      if (registers[dr] & 0x80000000)
+        CPSR |= 0x80000000;
+      if (registers[dr] == 0)
+        CPSR |= 0x40000000;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[dr] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x8000) { // STRH
+      uint16_t imm5 = (halfword & 0x07C0) >> 6;
+      uint16_t br = (halfword & 0x0038) >> 3;
+      uint16_t sr = (halfword & 0x0007);
+      uint32_t addr = registers[br] + imm5 * 2;
+      uint16_t value = registers[sr] & 0xFFFF;
+      writeHalf(addr, value);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(4) << +readHalf(addr) << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFE00) == 0x1800) { // ADDS register
+      uint16_t Rm = (halfword & 0x01C0) >> 6;
+      uint16_t Rn = (halfword & 0x0038) >> 3;
+      uint16_t dr = (halfword & 0x0007);
+      registers[dr] = registers[Rm] + registers[Rn];
+      CPSR &= ~(0xC0000000);
+      if (registers[dr] & 0x80000000)
+        CPSR |= 0x80000000;
+      if (registers[dr] == 0)
+        CPSR |= 0x40000000;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[dr] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x7000) { // STRB immediate
+      uint16_t imm5 = (halfword & 0x07C0) >> 6;
+      uint16_t br = (halfword & 0x0038) >> 3;
+      uint16_t sr = (halfword & 0x0007);
+      uint32_t addr = registers[br] + imm5;
+      writeHalf(addr, registers[sr] & 0xFFFF);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(2) << +readByte(addr) << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x7800) { // LDRB immediate
+      uint16_t imm5 = (halfword & 0x07C0) >> 6;
+      uint16_t br = (halfword & 0x0038) >> 3;
+      uint16_t dr = (halfword & 0x0007);
+      uint32_t addr = registers[br] + imm5;
+      registers[dr] = readByte(addr);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[dr] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFFC0) == 0x4300) { // ORRS register
+      uint16_t Rm = (halfword & 0x0038) >> 3;
+      uint16_t Rd = (halfword & 0x0007);
+      uint16_t destination = registers[Rd] | registers[Rm];
+      registers[Rd] = destination;
+      CPSR &= ~(0xC0000000);
+      if (destination & 0x80000000)
+        CPSR |= 0x80000000;
+      if (destination == 0)
+        CPSR |= 0x40000000;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x3000) { // ADDS immediate - 8 bit
+      uint16_t Rd8 = (halfword & 0x0700) >> 8;
+      uint16_t imm8 = (halfword & 0x00FF);
+      uint16_t destination = registers[Rd8] + imm8;
+      registers[Rd8] = destination;
+      CPSR &= ~(0xC0000000);
+      if (destination & 0x80000000)
+        CPSR |= 0x80000000;
+      if (destination == 0)
+        CPSR |= 0x40000000;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd8] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x2800) { // CMP immediate
+      uint16_t Rn = (halfword & 0x0700) >> 8;
+      uint16_t imm8 = (halfword & 0x00FF);
+      uint32_t destination = registers[Rn] - imm8;
+      CPSR &= ~(0xF0000000);
+      if (destination & 0x80000000)
+        CPSR |= 0x80000000;
+      if (destination == 0)
+        CPSR |= 0x40000000;
+      if (registers[Rn] >= imm8)
+        CPSR |= 0x20000000;
+      if ((registers[Rn] ^ imm8) & (registers[Rn] ^ destination) & 0x80000000)
+        CPSR |= 0x10000000;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +CPSR << "\n" << endl;
+      return 1;
     }
 
     cerr << "Thumb not implemented yet!" << endl;
@@ -236,8 +376,8 @@ bool cpuStep() {
     cout << hex << setfill('0') << setw(8) << +CPSR << "\n" << endl;
 
   } else if ((instruction & 0x0FF00000) == 0x05900000) { // LDR
-    uint32_t br = (instruction & 0x000F0000) >> 16;      // PC
-    uint32_t dr = (instruction & 0x0000F000) >> 12;      // SR
+    uint32_t br = (instruction & 0x000F0000) >> 16;
+    uint32_t dr = (instruction & 0x0000F000) >> 12;
     uint32_t offset = (instruction & 0x00000FFF);
     if (br == 15)
       offset += 8;
@@ -276,7 +416,8 @@ bool cpuStep() {
     registers[15] += 4;
     cout << hex << setfill('0') << setw(8) << +readWord(destination) << "\n"
          << endl;
-  } else if ((instruction & 0x0FFFFFF0) == 0x012FFF10) { // BX
+  } else if ((instruction & 0x0FFFFFF0) ==
+             0x012FFF10) { // BX - switch to thumb mode...
     uint32_t sr = (instruction & 0x0000000F);
     uint32_t target_value = registers[sr];
     if ((target_value & 0x00000001) == 0x00000001) {
@@ -307,7 +448,7 @@ int main() {
   registers[15] = 0x08000000; // registers[15] is the program counter(P.C.)
                               // registers[13] is Stack pointer(S.P)
                               // registers[14] is link register(L.R.)
-  for (int i = 0; i < 20; i++)
+  for (int i = 0; i < 60; i++)
     if (!cpuStep())
       break;
 
