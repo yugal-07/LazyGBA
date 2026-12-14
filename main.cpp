@@ -13,6 +13,7 @@ vector<uint8_t> IWRAM(32 * 1024, 0);
 vector<uint32_t> registers(16, 0);
 uint32_t CPSR = 0;
 vector<uint8_t> PaletteRAM(1024, 0);
+vector<uint8_t> MMIO(1024, 0);
 
 void checkROM(ifstream &file) {
   if (!file) {
@@ -43,6 +44,9 @@ uint8_t readByte(uint32_t addr) {
   } else if (addr >= 0x05000000 && addr < 0x05000000 + PaletteRAM.size()) {
     // addr is inside Palette RAM
     return PaletteRAM[addr - 0x05000000];
+  } else if (addr >= 0x04000000 && addr < 0x04000000 + MMIO.size()) {
+    // addr is inside Memory Map I/O
+    return MMIO[addr - 0x04000000];
   } else {
     cerr << "error reading address!" << endl;
     return 0;
@@ -57,6 +61,8 @@ void writeByte(uint32_t addr, uint8_t value) {
     IWRAM[addr - 0x03000000] = value; // IWRAM
   } else if (addr >= 0x05000000 && addr < 0x05000000 + PaletteRAM.size()) {
     PaletteRAM[addr - 0x05000000] = value; // Palette RAM
+  } else if (addr >= 0x04000000 && addr < 0x04000000 + MMIO.size()) {
+    MMIO[addr - 0x04000000] = value; // MMIO
   } else {
     cerr << "error writing address!" << endl;
   }
@@ -93,6 +99,54 @@ int countSetBits16(uint16_t n) {
     count++;
   }
   return count;
+}
+
+bool ThumbConditionCheck(uint8_t condition) {
+  bool N = CPSR & 0x80000000;
+  bool Z = CPSR & 0x40000000;
+  bool C = CPSR & 0x20000000;
+  bool V = CPSR & 0x10000000;
+  switch (condition) {
+  case 0x0:
+    return Z; // EQ
+  case 0x1:
+    return !Z; // NE
+  case 0x2:
+    return C; // CS
+  case 0x3:
+    return !C; // CC
+  case 0x4:
+    return N; // MI
+  case 0x5:
+    return !N; // PL
+  case 0x6:
+    return V; // VS
+  case 0x7:
+    return !V; // VC
+  case 0x8:
+    return C && !Z; // HI
+  case 0x9:
+    return !C || Z; // LS
+  case 0xA:
+    return N == V; // GE
+  case 0xB:
+    return N != V; // LT
+  case 0xC:
+    return !Z && (N == V); // GT
+  case 0xD:
+    return Z || (N != V); // LE
+  case 0xE:
+    return true; // AL
+  default:
+    return false;
+  }
+}
+void CPSRrefreshNZ(uint32_t destination) {
+  CPSR &= ~(0xC0000000);
+  if (destination & 0x80000000)
+    CPSR |= 0x80000000;
+  if (destination == 0)
+    CPSR |= 0x40000000;
 }
 
 bool cpuStep() {
@@ -138,6 +192,34 @@ bool cpuStep() {
       registers[destination] = registers[sourceNO];
       if (destination != 15)
         registers[15] += 2;
+      else {
+        if (registers[15] & 0x00000001) {
+          CPSR |= 0x00000020;
+          registers[15] &= ~0x00000001;
+        } else {
+          CPSR &= ~0x00000020;
+          registers[15] &= ~0x00000001;
+          registers[15] &= ~0x00000002;
+        }
+      }
+      cout << hex << setfill('0') << setw(8) << +registers[destination] << "\n"
+           << endl;
+      return 1;
+    } else if (((halfword & 0xFC00) == 0x4400) &&
+               (halfword & 0x0300) == 0x0000) { // ADD high register
+      uint16_t h1 = (halfword & 0x0080) >> 7;
+      uint16_t h2 = (halfword & 0x0040) >> 6;
+      uint16_t rm = (halfword & 0x0038) >> 3;
+      uint16_t rd = (halfword & 0x0007);
+      uint16_t destination = rd;
+      if (h1)
+        destination += 8;
+      uint16_t sourceNO = rm;
+      if (h2)
+        sourceNO += 8;
+      registers[destination] = registers[destination] + registers[sourceNO];
+      if (destination != 15)
+        registers[15] += 2;
       cout << hex << setfill('0') << setw(8) << +registers[destination] << "\n"
            << endl;
       return 1;
@@ -145,11 +227,7 @@ bool cpuStep() {
       uint16_t d = (halfword & 0x0700) >> 8;
       uint16_t m = (halfword & 0x00FF);
       registers[d] = m;
-      CPSR &= ~(0xC0000000);
-      if (registers[d] & 0x80000000)
-        CPSR |= 0x80000000;
-      if (registers[d] == 0)
-        CPSR |= 0x40000000;
+      CPSRrefreshNZ(registers[d]);
       registers[15] += 2;
       cout << hex << setfill('0') << setw(8) << +registers[d] << "\n" << endl;
       return 1;
@@ -186,7 +264,7 @@ bool cpuStep() {
       cout << hex << setfill('0') << setw(4) << +sn << "\n" << endl;
       registers[15] += 2;
       return 1;
-    } else if ((halfword & 0xFF80) == 0x4700) { // Thumb BX
+    } else if ((halfword & 0xFF80) == 0x4700) { // Thumb BX - switch to ARM
       uint16_t sr = (halfword & 0x0078) >> 3;
       uint32_t target_value = registers[sr];
       if (target_value & 0x00000001) {
@@ -194,7 +272,7 @@ bool cpuStep() {
         registers[15] = (target_value & ~0x00000001);
       } else {
         CPSR &= ~0x00000020;
-        registers[15] &= (target_value & ~0x00000002);
+        registers[15] = (target_value & ~0x00000002);
       }
       cout << hex << setfill('0') << setw(8) << +registers[15] << "\n" << endl;
       return 1;
@@ -220,11 +298,7 @@ bool cpuStep() {
       uint16_t sr = (halfword & 0x0038) >> 3;
       uint16_t dr = (halfword & 0x0007);
       registers[dr] = registers[sr] + imm3;
-      CPSR &= ~(0xC0000000);
-      if (registers[dr] & 0x80000000)
-        CPSR |= 0x80000000;
-      if (registers[dr] == 0)
-        CPSR |= 0x40000000;
+      CPSRrefreshNZ(registers[dr]);
       registers[15] += 2;
       cout << hex << setfill('0') << setw(8) << +registers[dr] << "\n" << endl;
       return 1;
@@ -243,11 +317,7 @@ bool cpuStep() {
       uint16_t Rn = (halfword & 0x0038) >> 3;
       uint16_t dr = (halfword & 0x0007);
       registers[dr] = registers[Rm] + registers[Rn];
-      CPSR &= ~(0xC0000000);
-      if (registers[dr] & 0x80000000)
-        CPSR |= 0x80000000;
-      if (registers[dr] == 0)
-        CPSR |= 0x40000000;
+      CPSRrefreshNZ(registers[dr]);
       registers[15] += 2;
       cout << hex << setfill('0') << setw(8) << +registers[dr] << "\n" << endl;
       return 1;
@@ -256,7 +326,7 @@ bool cpuStep() {
       uint16_t br = (halfword & 0x0038) >> 3;
       uint16_t sr = (halfword & 0x0007);
       uint32_t addr = registers[br] + imm5;
-      writeHalf(addr, registers[sr] & 0xFFFF);
+      writeByte(addr, registers[sr] & 0xFFFF);
       registers[15] += 2;
       cout << hex << setfill('0') << setw(2) << +readByte(addr) << "\n" << endl;
       return 1;
@@ -274,24 +344,16 @@ bool cpuStep() {
       uint16_t Rd = (halfword & 0x0007);
       uint16_t destination = registers[Rd] | registers[Rm];
       registers[Rd] = destination;
-      CPSR &= ~(0xC0000000);
-      if (destination & 0x80000000)
-        CPSR |= 0x80000000;
-      if (destination == 0)
-        CPSR |= 0x40000000;
+      CPSRrefreshNZ(destination);
       registers[15] += 2;
       cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
       return 1;
     } else if ((halfword & 0xF800) == 0x3000) { // ADDS immediate - 8 bit
       uint16_t Rd8 = (halfword & 0x0700) >> 8;
       uint16_t imm8 = (halfword & 0x00FF);
-      uint16_t destination = registers[Rd8] + imm8;
+      uint32_t destination = registers[Rd8] + imm8;
       registers[Rd8] = destination;
-      CPSR &= ~(0xC0000000);
-      if (destination & 0x80000000)
-        CPSR |= 0x80000000;
-      if (destination == 0)
-        CPSR |= 0x40000000;
+      CPSRrefreshNZ(destination);
       registers[15] += 2;
       cout << hex << setfill('0') << setw(8) << +registers[Rd8] << "\n" << endl;
       return 1;
@@ -310,6 +372,262 @@ bool cpuStep() {
         CPSR |= 0x10000000;
       registers[15] += 2;
       cout << hex << setfill('0') << setw(8) << +CPSR << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF000) == 0xD000) { // BLE
+      uint8_t cond = (halfword & 0x0F00) >> 8;
+      uint16_t imm8 = (halfword & 0x00FF);
+      int32_t offset = (imm8 & 0xFF);
+      if (offset >= 0x80)
+        offset -= 256;
+      offset *= 2;
+      if (ThumbConditionCheck(cond))
+        registers[15] = (registers[15] + 4) + offset;
+      else
+        registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[15] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFE00) == 0xBC00) { // POP
+      bool rbit = (halfword & 0x0100) >> 8;
+      uint16_t rl = (halfword & 0x00FF);
+      if (rbit) {
+        for (int i = 0; i <= 7; i++) {
+          if ((rl >> i) & 1) {
+            registers[i] = readWord(registers[13]);
+            registers[13] += 4;
+          }
+        }
+        uint32_t val = readWord(registers[13]);
+        registers[13] += 4;
+        if (val & 0x00000001) {
+          CPSR |= 0x00000020;
+          registers[15] = val;
+          registers[15] &= ~0x00000001;
+        } else {
+          CPSR &= ~0x00000020;
+          registers[15] = val;
+          registers[15] &= ~0x00000001;
+          registers[15] &= ~0x00000002;
+        }
+        return 1;
+      } else {
+        for (int i = 0; i <= 7; i++) {
+          if ((rl >> i) & 1) {
+            registers[i] = readWord(registers[13]);
+            registers[13] += 4;
+          }
+        }
+        registers[15] += 2;
+        cout << hex << setfill('0') << setw(8) << +registers[13] << "\n"
+             << endl;
+        return 1;
+      }
+    } else if ((halfword & 0xF800) == 0xC800) { // LDM
+      uint16_t rn = (halfword & 0x0700) >> 8;
+      uint16_t rl = (halfword & 0x00FF);
+      uint32_t addr = registers[rn];
+      for (int i = 0; i <= 7; i++)
+        if ((rl >> i) & 1) {
+          registers[i] = readWord(addr);
+          addr += 4;
+        }
+      registers[rn] = addr;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[0] << "\n" << endl;
+      cout << hex << setfill('0') << setw(8) << +registers[rn] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0xC000) { // STM
+      uint16_t rn = (halfword & 0x0700) >> 8;
+      uint16_t rl = (halfword & 0x00FF);
+      uint32_t addr = registers[rn];
+      for (int i = 0; i <= 7; i++)
+        if ((rl >> i) & 1) {
+          writeWord(addr, registers[i]);
+          addr += 4;
+        }
+      registers[rn] = addr;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[0] << "\n" << endl;
+      cout << hex << setfill('0') << setw(8) << +registers[rn] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x3800) { // SUBS
+      uint16_t Rd8 = (halfword & 0x0700) >> 8;
+      uint16_t imm8 = (halfword & 0x00FF);
+      uint32_t destination = registers[Rd8] - imm8;
+      registers[Rd8] = destination;
+      CPSRrefreshNZ(destination);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd8] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x6000) { // Thumb STR immediate
+      uint16_t imm5 = (halfword & 0x07C0) >> 6;
+      uint16_t br = (halfword & 0x0038) >> 3;
+      uint16_t sr = (halfword & 0x0007);
+      uint32_t addr = registers[br] + imm5 * 4;
+      writeWord(addr, registers[sr]);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +readWord(addr) << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x6800) { // Thumb LDR immediate
+      uint16_t imm5 = (halfword & 0x07C0) >> 6;
+      uint16_t br = (halfword & 0x0038) >> 3;
+      uint16_t dr = (halfword & 0x0007);
+      uint32_t addr = registers[br] + imm5 * 4;
+      registers[dr] = readWord(addr);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[dr] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x0800) { // Thumb LSRS immediate
+      uint16_t imm5 = (halfword & 0x07C0) >> 6;
+      uint16_t Rm = (halfword & 0x0038) >> 3;
+      uint16_t Rd = (halfword & 0x0007);
+      uint32_t val = registers[Rm];
+      if (imm5 == 0)
+        val = 0;
+      else
+        val = val >> imm5;
+      registers[Rd] = val;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x8800) { // Thumb LDRH immediate
+      uint16_t imm5 = (halfword & 0x07C0) >> 6;
+      uint16_t br = (halfword & 0x0038) >> 3;
+      uint16_t dr = (halfword & 0x0007);
+      uint32_t addr = registers[br] + imm5 * 2;
+      registers[dr] = readHalf(addr);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[dr] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) ==
+               0xE000) { // B - Thumb unconditional branch
+      uint16_t imm11 = (halfword & 0x07FF);
+      int16_t offset = imm11;
+      if (imm11 & 0x0400)
+        offset -= 2048;
+      offset *= 2;
+      registers[15] = registers[15] + 4 + offset;
+      cout << hex << setfill('0') << setw(8) << +registers[15] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFFC0) == 0x4000) { // ANDS register
+      uint16_t Rm = (halfword & 0x0038) >> 3;
+      uint16_t Rd = (halfword & 0x0007);
+      uint16_t destination = registers[Rm] & registers[Rd];
+      registers[Rd] = destination;
+      CPSRrefreshNZ(destination);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFFC0) == 0x4240) { // RSBS register
+      uint16_t Rm = (halfword & 0x0038) >> 3;
+      uint16_t Rd = (halfword & 0x0007);
+      uint32_t destination = 0 - registers[Rm];
+      registers[Rd] = destination;
+      CPSRrefreshNZ(destination);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x1000) { // ASRS immediate
+      uint16_t imm5 = (halfword & 0x07C0) >> 6;
+      uint16_t Rm = (halfword & 0x0038) >> 3;
+      uint16_t Rd = (halfword & 0x0007);
+      uint32_t val = registers[Rm];
+      if (imm5 == 0)
+        if (registers[Rm] & 0x80000000)
+          val |= 0xFFFFFFFF;
+        else
+          val &= ~0xFFFFFFFF;
+      else if (imm5 > 0) {
+        val = val >> imm5;
+        if (registers[Rm] & 0x80000000)
+          val |= 0xFFFFFFFFu << (32 - imm5);
+      }
+      registers[Rd] = val;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFFC0) == 0x4280) { // Thumb CMP register
+      uint16_t Rm = (halfword & 0x0038) >> 3;
+      uint16_t Rn = (halfword & 0x0007);
+      uint32_t destination = registers[Rn] - registers[Rm];
+      CPSR &= ~(0xF0000000);
+      if (destination & 0x80000000)
+        CPSR |= 0x80000000;
+      if (destination == 0)
+        CPSR |= 0x40000000;
+      if (registers[Rn] >= registers[Rm])
+        CPSR |= 0x20000000;
+      if ((registers[Rn] ^ registers[Rm]) & (registers[Rn] ^ destination) &
+          0x80000000)
+        CPSR |= 0x10000000;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +CPSR << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFF00) ==
+               0xB000) { // Thumb adjust SP (ADD/SUB immediate)
+      bool sbit = (halfword & 0x0080) >> 7;
+      uint16_t imm7 = (halfword & 0x007F);
+      uint16_t offset = imm7 * 4;
+      if (sbit)
+        registers[13] -= offset;
+      else
+        registers[13] += offset;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[13] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0x9000) { // Thumb STR SP-relative
+      uint16_t Rd = (halfword & 0x0700) >> 8;
+      uint16_t imm8 = (halfword & 0x00FF);
+      uint16_t offset = imm8 * 4;
+      uint32_t addr = registers[13] + offset;
+      writeWord(addr, registers[Rd]);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +readWord(addr) << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFE00) == 0x1E00) { // Thumb SUBS immediate
+      uint16_t imm3 = (halfword & 0x01C0) >> 6;
+      uint16_t Rn = (halfword & 0x0038) >> 3;
+      uint16_t Rd = (halfword & 0x0007);
+      uint32_t destination = registers[Rn] - imm3;
+      registers[Rd] = destination;
+      CPSRrefreshNZ(destination);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFFC0) == 0x4040) { // EORS register
+      uint16_t Rm = (halfword & 0x0038) >> 3;
+      uint16_t Rd = (halfword & 0x0007);
+      uint32_t destination = registers[Rd] ^ registers[Rm];
+      registers[Rd] = destination;
+      CPSRrefreshNZ(destination);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFFC0) == 0x4340) { // MULS register
+      uint16_t Rm = (halfword & 0x0038) >> 3;
+      uint16_t Rd = (halfword & 0x0007);
+      uint32_t destination = registers[Rd] * registers[Rm];
+      registers[Rd] = destination;
+      CPSRrefreshNZ(destination);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xFE00) == 0x1A00) { // SUBS register
+      uint16_t Rm = (halfword & 0x01C0) >> 6;
+      uint16_t Rn = (halfword & 0x0038) >> 3;
+      uint16_t Rd = (halfword & 0x0007);
+      uint32_t destination = registers[Rn] - registers[Rm];
+      registers[Rd] = destination;
+      CPSRrefreshNZ(destination);
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
+      return 1;
+    } else if ((halfword & 0xF800) == 0xA800) {
+      uint16_t Rd = (halfword & 0x0700) >> 8;
+      uint16_t imm8 = (halfword & 0x00FF);
+      uint16_t offset = imm8 * 4;
+      registers[Rd] = registers[13] + offset;
+      registers[15] += 2;
+      cout << hex << setfill('0') << setw(8) << +registers[Rd] << "\n" << endl;
       return 1;
     }
 
@@ -448,9 +766,14 @@ int main() {
   registers[15] = 0x08000000; // registers[15] is the program counter(P.C.)
                               // registers[13] is Stack pointer(S.P)
                               // registers[14] is link register(L.R.)
-  for (int i = 0; i < 60; i++)
+
+  for (int i = 0; i < 50000; i++) {
+    if (i != 0 && i % 10 == 0) {
+      uint8_t v = readWord(0x04000006); // current VCOUNT byte
+      writeWord(0x04000006, (v + 1) % 228);
+    }
     if (!cpuStep())
       break;
-
+  }
   return 0;
 }
