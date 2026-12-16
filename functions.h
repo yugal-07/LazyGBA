@@ -1,4 +1,5 @@
 #pragma once
+#include <SDL2/SDL.h>
 #include <cstdint>
 #include <fstream>
 
@@ -19,3 +20,8 @@ bool ThumbConditionCheck(uint8_t condition);
 void CPSRrefreshNZ(uint32_t destination);
 
 void doDMA3();
+
+void SDLinit();
+void drawSurface(uint32_t *pixelBuffer, SDL_Surface *winSurface);
+void SDLshutdown();
+bool pollevent();

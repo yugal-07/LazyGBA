@@ -20,6 +20,7 @@ std::vector<uint8_t> VRAM(1024 * 96, 0);
 std::vector<uint8_t> OAM(1024, 0);
 std::vector<uint8_t> BIOS(1024 * 16, 0);
 std::vector<uint8_t> SRAM(1024 * 32, 0);
+SDL_Window *window = nullptr;
 
 struct nullbuf : std::streambuf {
   int overflow(int c) override { return c; }
@@ -42,6 +43,9 @@ int main(int argc, char *argv[]) {
                               // registers[14] is link register(L.R.)
   bool stopped = false;
   int limit = 1000000;
+
+  SDLinit();
+
   if (argc > 1)
     limit = std::stoi(argv[1]);
   if (argc > 2 && std::string(argv[2]) == "q") {
@@ -55,12 +59,17 @@ int main(int argc, char *argv[]) {
     for (int t = 0; t < 4; t++) {
       uint32_t base = 0x04000100 + t * 4;
       uint16_t ctrl = readHalf(base + 2);  // timer control
-      if (ctrl & 0x80) {                        // bit 7 = timer enabled
+      if (ctrl & 0x80) {                   // bit 7 = timer enabled
         uint16_t counter = readHalf(base); // timer counter
         writeHalf(base, (counter + 1) & 0xFFFF);
       }
     }
     if (!cpuStep()) {
+      stopped = true;
+      break;
+    }
+    if (!pollevent()) {
+      SDLshutdown();
       stopped = true;
       break;
     }
@@ -92,5 +101,6 @@ int main(int argc, char *argv[]) {
             << +readHalf(0x04000004) << "\n";
   std::cerr << std::hex << std::setfill('0') << std::setw(8) << +registers[15]
             << "\n";
+
   return 0;
 }
