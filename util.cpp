@@ -7,18 +7,17 @@
 #include <string>
 #include <sys/types.h>
 #include <vector>
-using namespace std;
 
-void checkROM(ifstream &file) {
+void checkROM(std::ifstream &file) {
   if (!file) {
-    cerr << "Error opening file!" << endl;
+    std::cerr << "Error opening file!" << std::endl;
     exit(EXIT_FAILURE);
   }
-  cout << "File found successfully!" << endl;
+  std::cout << "File found successfully!" << std::endl;
 }
-void getROMdata(ifstream &file, string &s) {
-  uintmax_t fsize = filesystem::file_size(s);
-  vector<unsigned char> buffer(fsize);
+void getROMdata(std::ifstream &file, std::string &s) {
+  uintmax_t fsize = std::filesystem::file_size(s);
+  std::vector<unsigned char> buffer(fsize);
   if (fsize > 0) {
     file.read((char *)buffer.data(), fsize);
   }
@@ -94,7 +93,9 @@ void doDMA3() {
   }
   CNT &= ~0x80000000;
   writeWord(0x040000dc, CNT);
-  cout << hex << setfill('0') << setw(8) << +source << endl;
-  cout << hex << setfill('0') << setw(8) << +destination << "\n";
-  cout << hex << setfill('0') << setw(4) << +count << "\n";
+  std::cout << std::hex << std::setfill('0') << std::setw(8) << +source
+            << std::endl;
+  std::cout << std::hex << std::setfill('0') << std::setw(8) << +destination
+            << "\n";
+  std::cout << std::hex << std::setfill('0') << std::setw(4) << +count << "\n";
 }

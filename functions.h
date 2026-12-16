@@ -1,12 +1,11 @@
 #pragma once
 #include <cstdint>
 #include <fstream>
-using namespace std;
 
 bool cpuStep();
 
-void checkROM(ifstream &file);
-void getROMdata(ifstream &file, string &s);
+void checkROM(std::ifstream &file);
+void getROMdata(std::ifstream &file, std::string &s);
 
 uint8_t readByte(uint32_t addr);
 void writeByte(uint32_t addr, uint8_t value);

@@ -5,7 +5,6 @@
 #include <iostream>
 #include <sys/types.h>
 #include <vector>
-using namespace std;
 
 uint8_t readByte(uint32_t addr) {
   if (addr >= 0x08000000 && addr < 0x08000000 + 0x2000000) {
@@ -40,14 +39,14 @@ uint8_t readByte(uint32_t addr) {
     // addr is inside SRAM - static RAM , used for saving rom data
     return SRAM[addr - 0x0e000000];
   } else {
-    cerr << "error reading address 0x" << hex << setw(8) << setfill('0')
-         << +addr << endl;
+    std::cerr << "error reading address 0x" << std::hex << std::setw(8)
+              << std::setfill('0') << +addr << std::endl;
     return 0;
   }
 }
 void writeByte(uint32_t addr, uint8_t value) {
   if (addr >= 0x08000000 && addr < 0x08000000 + 0x2000000) {
-    cerr << "cannot write ROM!" << endl;
+    std::cerr << "cannot write ROM!" << std::endl;
   } else if (addr >= 0x02000000 && addr < 0x02000000 + EWRAM.size()) {
     EWRAM[addr - 0x02000000] = value; // EWRAM
   } else if (addr >= 0x03000000 && addr < 0x03000000 + IWRAM.size()) {
@@ -65,8 +64,8 @@ void writeByte(uint32_t addr, uint8_t value) {
   } else if (addr >= 0x0e000000 && addr < 0x0e000000 + SRAM.size()) {
     SRAM[addr - 0x0e000000] = value; // SRAM
   } else {
-    cerr << "error reading address 0x" << hex << setw(8) << setfill('0')
-         << +addr << endl;
+    std::cerr << "error reading address 0x" << std::hex << std::setw(8)
+              << std::setfill('0') << +addr << std::endl;
   }
 }
 
